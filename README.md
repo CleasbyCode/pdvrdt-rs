@@ -1,67 +1,59 @@
 # pdvrdt-rs
-***This is an experimental Rust port of my C++ steganography tool [***pdvrdt***](https://github.com/CleasbyCode/pdvrdt)***
 
-***pdvrdt-rs*** is a steganography command-line tool for concealing and extracting any file type via a **PNG** image.
+pdvrdt-rs is a Linux command-line tool that embeds an encrypted file in a PNG image and recovers it with a **recovery KEY**. This experimental Rust port and the [C++ CLI](https://github.com/CleasbyCode/pdvrdt) can recover each other’s version 6.0 images.
 
-![Demo Image](https://github.com/CleasbyCode/pdvrdt_rust/blob/main/demo_image/prdt_717994.png)  
-***Demo Image -*** ***KEY: 4KQr-Cusn-uM8d-8SjD-UJv6-565C***
+**Save the KEY when concealment finishes.** The CLI prints it once to standard output and does not save a separate copy. You need both the image and the KEY to recover the file. Use a legacy release for images created with a numeric PIN before version 6.0.
 
-It is format-compatible with the C++ ***pdvrdt***: either build can recover the other's images.
+[Download the demo PNG](https://raw.githubusercontent.com/CleasbyCode/pdvrdt-rs/main/demo_image/prdt_717994.png) and run `pdvrdt-rs recover prdt_717994.png`. At the prompt, enter `4KQr-Cusn-uM8d-8SjD-UJv6-565C`. This public KEY is for the demo only.
 
-Your data file is compressed with ***flate2/zlib***, then encrypted with ***XChaCha20-Poly1305*** (***libsodium*** secretstream, via the Rust ***alkali*** bindings) under a key derived by ***Argon2id*** from a randomly generated 128-bit ***recovery KEY***, and finally embedded in the cover image. The KEY is displayed once, at the end of ***conceal***, as 24 letters and digits in groups of four (*XXXX-XXXX-XXXX-XXXX-XXXX-XXXX*), and is never stored anywhere: without it the concealed file cannot be recovered. Its last two characters are a check, so most typing mistakes are reported straight away.
+![Demo cover containing an embedded file](https://raw.githubusercontent.com/CleasbyCode/pdvrdt-rs/main/demo_image/prdt_717994.png)
 
-Images created before ***pdvrdt-rs 6.0*** (or ***pdvrdt 6.0***) used a numeric ***recovery PIN*** instead. They remain recoverable with that PIN: ***recover*** reads the image's version where it can and prompts for a ***KEY*** or ***PIN*** to match (*see [Usage](#usage)*).
-
-Using the ***default conceal mode***, you can conceal any file type, with the finished image capped at ***2GiB***. The other platform conceal modes and the compatible social media sites (*listed below*) have their own ***much smaller*** size limits and other requirements.
-
-There is also a [***Web edition***](https://cleasbycode.co.uk/pdvrdt/app/), which you can use immediately, as a convenient alternative to downloading and compiling the CLI source code. Web file uploads are limited to **20MiB**.
+You can also use the [web edition](https://cleasbycode.co.uk/pdvrdt/app/). Its upload limits may differ from the CLI limits below.
 
 ## How pdvrdt-rs conceals data
 
-Unlike the common [***LSB***](https://ctf101.org/forensics/what-is-stegonagraphy/) (*Least Significant Bit*) steganography method of concealing data within the pixels of a cover image, ***pdvrdt-rs*** mostly hides data within the ***chunks*** of a ***PNG*** image (IDAT, iCCP).
+The CLI prepares the secret file as a zlib stream using flate2. It encrypts the filename and file contents with [libsodium secretstream](https://doc.libsodium.org/secret-key_cryptography/secretstream) (XChaCha20-Poly1305). Argon2id derives the 256-bit encryption key from a randomly generated 128-bit recovery KEY and a salt stored in the image.
 
-| Conceal&nbsp;mode | Storage Method | Compatible Platforms |
-| :---: | :---: | :---: |
-| *(no option)* | Last IDAT Chunk | X-Twitter, ImgPile, PostImage,<br>ImgBB, Flickr |
-| ***-m*** | iCCP Profile Chunk | ***Mastodon***<br>(also X-Twitter, within its limits) |
-| ***-r*** | RGB Pixel Samples<br>(***Adaptive Matrix Embedding***) | ***Reddit*** only |
+| Mode | Where the encrypted data goes | When to use it |
+| --- | --- | --- |
+| Default | An extra IDAT chunk after the image’s compressed pixel data | Local storage or services that preserve the original PNG |
+| `-m` | An iCCP colour profile | Mastodon, or X within the [compatibility thresholds](#compatible-platforms) |
+| `-r` | RGB pixel samples | Reddit, or Mastodon within those thresholds |
 
-The one platform exception to the default chunk storage method is ***Reddit***, which has its own conceal mode. ***Reddit*** re-encodes uploaded images and discards the metadata chunks the default mode relies on, so ***-r*** is the only mode that works there, and it carries the payload in the image's pixels instead.
+[PNG defines IDAT as critical image data and iCCP as an ancillary colour profile](https://www.w3.org/TR/png-3/). Re-encoding can rebuild the IDAT stream and discard the extra bytes, even when the picture looks identical. Removing colour profiles can destroy an `-m` payload. The presence of a payload in either chunk can be detected, and its size gives information about the compressed file size.
 
-For the ***Reddit*** conceal mode (***-r***), we use the advanced steganography method [***content-adaptive LSB matching with Hamming-code matrix embedding***](https://www.google.com/search?q=content-adaptive+LSB+matching+with+Hamming+code+matrix+embedding), a spatial-domain [***syndrome coding***](https://www.google.com/search?q=matrix+embedding+syndrome+coding+steganography) scheme, as this is the only storage method that currently works for ***Reddit***. The matrix-embedding half is the construction popularised by [***F5***](https://www.google.com/search?q=F5+steganography+algorithm), moved from JPEG coefficients to image pixels.
+### How the Reddit carrier works
 
-Each 4 bits of payload are carried by 15 RGB samples drawn from a permutation keyed by the recovery KEY, using ***(1,15,4) Hamming-syndrome matrix embedding***: the syndrome is moved to the target by a single ±1 change (*LSB matching, not LSB replacement*).  
+The pixel carrier uses content-adaptive least significant bit (LSB) matching with [Hamming-code matrix embedding](https://www2.htw-dresden.de/~westfeld/publikationen/21370289.pdf). A 24-byte carrier header occupies the first 576 keyed RGB samples using 3× majority-voted repetition. After the header, each group of 15 RGB samples carries four payload bits: the encoder makes no change if the group already represents the target bits, and otherwise adjusts one sample by ±1, or two samples if their combined distortion cost is lower. Costs reflect local image activity, channel sensitivity and smoothness relative to the same channel of the eight surrounding pixels.
 
-Which sample to change is chosen by a per-sample distortion cost derived from local image activity and channel sensitivity, so edits land in textured regions rather than flat ones. Where two changes cost less than the one required change, it takes them — measured on a 4.3-megapixel cover, 93% of groups need one change, 0.4% take two and 6% need none, about 4.25 bits per changed sample.
+Argon2id and ChaCha20 derive the sample order, header/payload whitening keystreams and tie-break bits from the recovery KEY. The decoder rejects unsuitable images, such as those with transparent pixels or too few samples, before asking for a KEY. Once it checks a candidate carrier, an incorrect KEY and the absence of a matching carrier produce the same message.
 
-Carrier positions are derived from the 128-bit recovery KEY using ***Argon2id*** and ***ChaCha20***, so testing whether an image holds a payload costs a full ***Argon2id*** evaluation per guessed KEY, and recovery reports the same error for a wrong KEY/PIN as for an ordinary PNG. Keyed positions alone do not guarantee that an image is undetectable as steganography.  
+Larger dimensions increase capacity. Image content affects PNG size and how visible the changes may be. Use [capsize](#checking-capacity-with-capsize) to measure the cover before embedding.
 
-***Reddit*** images created with ***pdvrdt-rs 6.0*** (or ***pdvrdt 6.0***) or later cannot be recovered by older versions. Images created with ***5.x***, which use a numeric PIN, remain recoverable with that PIN.  
+### Demonstrations
 
-In the default and ***-m*** modes, by contrast, the presence of a payload-carrying chunk is visible to anyone; what is hidden is its contents.
+These recordings show earlier releases. Follow the [version 6.0 instructions](#usage) for the current KEY format. Videos showing a numeric PIN require a legacy release to reproduce.
 
-To maximise storage capacity for the ***Reddit*** platform, use a cover image with large dimension sizes, up to the **8192x8192** maximum.  Quality of cover image is not important for this method and should be kept basic for the largest dimensions to help minimise cover image file size.
-
-The ***-r*** mode carries far less data than the default mode, so use ***capsize*** to measure a cover image before choosing a payload (see [Checking capacity](#checking-capacity-with-capsize)).  
-
-https://github.com/user-attachments/assets/76732196-815b-45ac-b71d-6e1aca672e25  
-
-https://github.com/user-attachments/assets/7b448218-fe6a-4c3a-8a02-c126dd4cd830
+- [Embed a text file with the legacy C++ CLI and share the PNG on X](https://github.com/user-attachments/assets/76732196-815b-45ac-b71d-6e1aca672e25)
+- [Conceal and recover a text file in the web edition (v4.6)](https://github.com/user-attachments/assets/7b448218-fe6a-4c3a-8a02-c126dd4cd830)
 
 ## Requirements & Compilation (Linux)
 
-Building requires a Rust toolchain (installed with ***rustup***) and a C compiler: ***libsodium*** is compiled from source and statically linked by `libsodium-sys-stable`, so no system ***libsodium*** package is needed.
+Use Rust 1.88 or newer, Cargo, a C compiler and Make. The default locked build compiles and statically links libsodium through `libsodium-sys-stable`. The commands below install Rust with rustup.
 
 ```console
 $ sudo apt update
-$ sudo apt install build-essential curl
+$ sudo apt install build-essential curl git
 
 $ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 $ source "$HOME/.cargo/env"
 
+$ git clone https://github.com/CleasbyCode/pdvrdt-rs.git
+$ cd pdvrdt-rs
+
 $ cargo build --release --locked
 
-$ sudo cp target/release/pdvrdt-rs /usr/bin
+$ sudo install -m 0755 target/release/pdvrdt-rs /usr/local/bin/pdvrdt-rs
 ```
 
 ## Usage
@@ -75,10 +67,28 @@ Usage: pdvrdt-rs conceal [-m|-r] <cover_image> <secret_file>
        pdvrdt-rs --info
 ```
 
-Run `pdvrdt-rs --info` for the full built-in guide to modes, platform options and size limits.
+Run `pdvrdt-rs --info` for the built-in guide.
+
+Use `conceal` to embed a file, `recover` to extract it and `capsize` to measure a Reddit cover without saving an image.
+
+The CLI writes output in the current directory. Recovery uses the embedded filename if available and never overwrites an existing entry. If the name is taken, the CLI tries `_1`, `_2` and so on before the extension. In this example the original file is still present. Your output image name and KEY will differ.
 
 ```console
 $ pdvrdt-rs conceal your_cover_image.png your_secret_file.doc
+
+Cover image: your_cover_image.png (1.1MiB).
+Data file:   your_secret_file.doc (18KiB).
+
+Preparing cover image...
+ ✓ 900x600, 8-bit RGB, color metadata kept, other metadata removed.
+Compressing data file...
+ ✓ 18KiB -> 2KiB (88% smaller).
+Encrypting...
+ ✓ XChaCha20-Poly1305, 256-bit key derived by Argon2id from the 128-bit recovery KEY.
+Embedding...
+ ✓ Final IDAT chunk (2KiB).
+Writing output image...
+ ✓ 1.1MiB.
 
 Platform compatibility for output image:-
 
@@ -88,7 +98,7 @@ Platform compatibility for output image:-
  ✓ ImgPile
  ✓ X-Twitter
 
-Saved "file-embedded" PNG image: prdt_151529.png (143029 bytes).
+Saved "file-embedded" PNG image: prdt_151529.png (1183942 bytes).
 
 Recovery KEY: [***Ad1u-LDhm-KKmU-opwq-FkZp-FCzc***]
 
@@ -98,123 +108,115 @@ Complete!
 
 $ pdvrdt-rs recover prdt_151529.png
 
+Image file: prdt_151529.png (1.1MiB).
+
+Locating hidden data...
+ ✓ Default mode, IDAT chunk (2KiB).
+
 KEY: ****-****-****-****-****-****
 
-Extracted hidden file: your_secret_file.doc (6165 bytes).
+Deriving key...
+ ✓ Argon2id from the 128-bit recovery KEY.
+Decrypting...
+ ✓ XChaCha20-Poly1305, authenticated.
+Decompressing...
+ ✓ 2.2KiB -> 18.5KiB.
+Writing output file...
+ ✓ your_secret_file_1.doc (18.5KiB).
 
 Complete! Please check your file.
-
 ```
 
-pdvrdt-rs ***mode*** arguments:
+## File requirements
 
-  ***conceal*** - Compresses, encrypts and embeds your secret data file within a ***PNG*** cover image.  
-  ***recover*** - Decrypts, uncompresses and extracts the concealed data file from a ***PNG*** cover image (*recovery KEY/PIN required*).  
-  ***capsize*** - Reports the adaptive carrier capacity of a cover image for ***-r*** mode. No image is saved.
+Both inputs must be non-empty regular files. Image filenames must end in `.png` (case-insensitive), including during recovery. The general limit is **3 GiB per input file**. Concealment applies these additional limits.
 
-The ***recover*** prompt says which secret the image takes:
+| Mode | Maximum cover size | Maximum width and height | Maximum secret input | Maximum finished PNG |
+| --- | ---: | ---: | ---: | ---: |
+| Default | 4 MiB | 4096 × 4096 | 3 GiB | 2 GiB |
+| Mastodon (`-m`) | 4 MiB | 4096 × 4096 | 3 GiB | 16 MiB |
+| Reddit (`-r`) | 16 MiB | 8192 × 8192 | 20 MiB | 20 MiB |
 
-| Image | Prompt |
-| --- | --- |
-| Default or ***-m*** image made with ***6.0*** or later | `KEY:` |
-| Default or ***-m*** image made before ***6.0*** | `PIN:` |
-| ***-r*** (*Reddit*) image (*any version*) | `KEY/PIN:` |
+A secret file can exceed the output limit if it compresses sufficiently and meets the input limit. Decoded/inflated cover scanlines are also capped at **272 MiB**, so `8192 × 8192` covers in Reddit mode are limited to 8-bit colour depths (16-bit truecolor covers require smaller dimensions). For the two chunk modes, the **finished PNG** includes the prepared cover, stored data, filename, encryption and authentication overhead, recovery metadata and PNG framing. In Reddit mode, the encrypted data must fit the [pixel carrier](#checking-capacity-with-capsize) and the re-encoded PNG must fit the output limit.
 
-A ***-r*** image cannot be identified until the KEY or PIN has been entered, because it is what locates the hidden data. Error messages follow the same rule.
+### Cover images
 
-Requirements for the cover image:
+- Use a static PNG. The CLI rejects animated PNGs (APNG). Supported colour chunks must be unique and precede the palette and image data. A cover cannot declare both iCCP and sRGB.
+- Default and Mastodon (`-m`) modes remove recognised stale payloads and may convert a suitable 8-bit RGB or RGBA cover (at most 256 colours) to indexed colour, favouring the smaller representation unless indexing makes the dimensions eligible for sharing on X.
+- Default mode preserves supported colour metadata where compatible with the output encoding.
+- Mastodon mode replaces iCCP or sRGB with an RGB profile containing the payload. It converts greyscale covers to RGB or RGBA (without palettizing them) and retains compatible colour metadata.
+- Reddit mode requires fully opaque pixels. It writes a non-interlaced, metadata-free, 8-bit RGB PNG.
 
-● PNG only. The cover must be **4MiB** or smaller in the default and ***-m*** modes; ***-r*** instead allows a cover up to **16MiB**.
+### Filenames and compression
 
-● Neither side may exceed **4096** pixels in the default and ***-m*** modes. ***-r*** allows up to **8192x8192**, because its capacity comes from the pixels themselves rather than from a chunk appended to the image.
-
-● Animated PNG (***APNG***) covers are rejected. Static PNG colour metadata is preserved.
-
-● ***-m*** mode accepts covers with iCCP or sRGB declarations, but because its payload occupies the iCCP chunk, those declarations are replaced in the output while compatible colour metadata is retained.
-
-● ***-r*** mode emits a non-interlaced, metadata-free, 8-bit RGB PNG, and rejects covers containing transparency.
-
-Requirements for the secret data file:
-
-● The embedded filename must be no longer than **20 bytes**, must not begin with `.` or `-` or end with a space or `.`, and must not contain control characters. The name is stored in the image and restored on ***recover***.
-
-● Your data file is compressed before encryption. Recognised already-compressed file types (`.zip`, `.7z`, `.mp4`, `.jpg`, `.png`, etc) are stored in a level-0 zlib stream instead. For anything else destined for a small platform limit, consider compressing it yourself first (*zip, rar, 7z, etc.*) so that you know its exact stored size.
+- Input basenames must exclude ASCII control characters, DEL and the characters `/ \ : * ? " < > |` (`/` separates directory components).
+- The embedded filename is the secret file’s basename. During `conceal`, it must be **at most 20 UTF-8 bytes**, including the extension (non-ASCII characters take 2–4 bytes each). It cannot be `.` or `..`, start with `.` or `-`, end with a space or `.`, or contain C1 controls, bidirectional formatting characters, zero-width/invisible spoofing characters, Unicode line/paragraph separators or Unicode Tag characters. During `recover`, names up to 255 bytes are accepted and unsafe Unicode code points are neutralized to `_` so older or foreign payloads remain recoverable.
+- The CLI checks file headers for already-compressed formats such as ZIP, 7-Zip, RAR, gzip, MP4, MKV, MP3, JPEG and PNG. It wraps recognised formats in a level-0 zlib stream regardless of the extension. Precompressing a file lets you measure the archive size, but zlib framing and encryption still add bytes.
 
 ## Compatible Platforms
 
-*Posting size limit measured by the ***combined*** size of the ***cover image*** + ***compressed data file:****
+The report compares the finished PNG with the following **local thresholds**. The CLI uses binary units (1 MiB = 1,048,576 bytes). Services may publish different limits or change how they process uploads.
 
-● ***Flickr*** (**200MB**), ***ImgBB*** (**32MB**), ***PostImage*** (**32MB**), ***ImgPile*** (**8MB**), ***X-Twitter*** (**5MB** + **dimension limits, see below*).
+| Service | Mode | Maximum PNG size in the report | Additional checks |
+| --- | --- | ---: | --- |
+| [Flickr](https://www.flickrhelp.com/hc/en-us/articles/4404079649300-Flickr-upload-requirements) | Default | 200 MiB | None |
+| [ImgBB](https://imgbb.com/) | Default | 32 MiB | None |
+| [Postimages](https://postimages.org/faq) (`PostImage`) | Default | 32 MiB | None |
+| ImgPile | Default | 8 MiB | None |
+| X (Twitter) (`X-Twitter`) | Default or `-m` | 5 MiB | Each side must be 68–4096 pixels for indexed colour or 68–900 pixels for other encodings. In `-m`, iCCP data must fit in 10 KiB, excluding the 12-byte PNG chunk framing. |
+| Mastodon | `-m` or `-r` | 16 MiB | Width × height ≤ 8,294,400 pixels |
+| Reddit | `-r` | 20 MiB | Payload must fit the carrier |
 
-The source file may be larger than a platform limit: ***pdvrdt-rs*** applies the limit to the resulting compressed/encrypted representation, so a highly compressible input remains eligible when the final PNG fits.
+The Mastodon check uses a total pixel count. Both 3840 × 2160 and 4000 × 2000 pass it. Larger images can still be created locally within the [file requirements](#file-requirements). Check the [instance’s media limits](https://docs.joinmastodon.org/entities/Instance/) before uploading.
 
-*X-Twitter image dimension size limits:*
-
-● ***PNG-32/24*** (*Truecolor*) **68x68** Min. — **900x900** Max.
-
-● ***PNG-8*** (*Indexed-color*) **68x68** Min. — **4096x4096** Max.
-
-**Other: platforms with their own conceal mode:**
-
-● ***Mastodon*** (***-m option***). The finished "*file-embedded*" ***PNG*** must not exceed **16MiB**, so the cover image (itself capped at **4MiB** and **4096x4096**) and the compressed data file share one budget. Because the ***-m*** payload lives in a small chunk rather than the pixels, these images also remain postable on ***X-Twitter*** when they fit its own limits (**10KiB** iCCP chunk and dimensions requirements).
-
-● ***Reddit*** (***-r option***). The cover image must be no larger than **16MiB** and **8192x8192** pixels; the data file and the finished image must each stay within Reddit's **20MiB** upload ceiling. The actual carrier capacity of the cover is ***much smaller*** than any of those numbers and depends on its dimension sizes. Use `pdvrdt-rs capsize` to measure it.
-
-For platforms such as ***X-Twitter*** & ***ImgPile***, which have smaller data size limits, you may want to focus on data that compresses well, such as text files, etc.
-
-***ImgPile***: sign in to an account before sharing, otherwise the embedded data will not be preserved.
+**Verify a download before relying on a service.** Use the original PNG whenever possible. [Flickr may restrict access to originals](https://www.flickrhelp.com/hc/en-us/articles/4404079675156-Downloading-content-from-Flickr). Sign in before sharing on ImgPile. On Reddit or X, expand the image before saving and check that you received the full-resolution PNG. Resizing, lossy conversion or changes to RGB samples can break pixel recovery. Keep the original image and KEY separately.
 
 ## Checking capacity with capsize
 
-***capsize*** prepares the cover image exactly as ***conceal -r*** would, then reports how much encrypted payload it can carry. Nothing is written to disk. The figures apply only to the ***Reddit*** carrier; the default and ***-m*** modes are limited by output size, not by pixel capacity.
+Run `capsize` to validate the cover and measure its Reddit carrier capacity without saving an image. Example output is abbreviated.
 
 ```console
 $ pdvrdt-rs capsize basic_img_large_dims.png
 
-Reddit capacity check for conceal -r mode only.
+Cover image: basic_img_large_dims.png (5.3MiB).
+Capacity check for conceal -r (Reddit) mode only.
 
-Cover Image: 5400KiB, 1600x1600, Non-interlaced 8-bit RGB PNG, Adaptive (1,15,4) matrix embedding.
-
-Theoretical adaptive capacity limit for this cover image:              255980 bytes (~249KiB).
-Conservative maximum stored payload capacity with a 20-byte filename:  255762 bytes (~249KiB).
-Recommended  maximum stored payload capacity with a 20-byte filename:  254738 bytes (~248KiB).
+Preparing cover image...
+ ✓ 1600x1600, 8-bit RGB, metadata removed.
+Measuring carrier capacity...
+ ✓ 255980 bytes (250KiB), adaptive (1,15,4) matrix embedding.
+Calculating payload limits...
+ ✓ 255783 bytes (249.8KiB) conservative maximum, 254759 bytes (248.8KiB) recommended, for a 20-byte filename.
 ```
 
-The figure reported is the total encrypted ***envelope*** capacity, not a raw secret-file limit: for a payload contained in one encryption frame, the filename, encryption and recovery metadata consume 199 to 218 bytes, and larger payloads add framing overhead. Don't aim at the theoretical limit — where capacity allows, keep the stored payload at least **1KiB** below the conservative maximum. The size check performed by ***conceal*** is the authoritative one.
+The first figure is the total encrypted capacity. For a single encryption frame, the filename and encryption and recovery metadata use 178–197 bytes. Larger payloads add framing overhead. The conservative maximum assumes a 20-byte filename and applies to the **prepared zlib stream** (deflated for compressible inputs, or level-0 stored for already-compressed inputs). Where possible, leave at least 1 KiB below that maximum. Only `conceal -r` checks both the actual payload fit and the final PNG size.
 
 ## Conceal mode platform options
 
-To create compatible "*file-embedded*" ***PNG*** images for posting on the ***Mastodon*** platform, you must use the ***-m*** option with ***conceal*** mode.
-  ```console
-  $ pdvrdt-rs conceal -m my_image.png hidden.doc
+Use `-m` for the dedicated Mastodon profile mode. Use `-r` for Reddit’s pixel carrier, which can also work on Mastodon within the [report thresholds](#compatible-platforms).
+
+```console
+$ pdvrdt-rs conceal -m my_image.png hidden.doc
+$ pdvrdt-rs conceal -r my_image.png hidden.doc
 ```
-
-To create compatible "*data-concealed*" ***PNG*** images for posting on the ***Reddit*** platform, you must use the ***-r*** option with ***conceal*** mode.
-  ```console
-  $ pdvrdt-rs conceal -r my_image.png hidden.doc
-```
-
-  These images are only compatible for posting on ***Reddit***. Your embedded data file will be lost if posted on a different platform.
-
-  When saving/downloading an image from ***Reddit*** or ***X-Twitter*** make sure to click on the image within the post to fully expand it before saving.
 
 ## Recovery KEY format
 
-This section is for anyone writing a compatible implementation. Everything below is fixed by pdvrdt 6.0, and ***pdvrdt-rs*** uses exactly the same format.
+Both implementations use the following version 6.0 format.
 
-***The KEY*** is 16 bytes from a cryptographic random number generator (*never all zero*). It is written as:
+The recovery KEY consists of 16 cryptographically random bytes. The all-zero value is invalid.
 
-1. ***Body*** — the 16 bytes read as one 128-bit big-endian integer, written in Base58 as exactly 22 digits, most significant first, padded on the left with `1` (*the zero digit*). Alphabet (*Bitcoin's*): `123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz`.
-2. ***Check*** — two more characters:
+1. **Body** — the 16 bytes read as one 128-bit big-endian integer, written in Base58 as exactly 22 digits, most significant first, padded on the left with `1` (*the zero digit*). The Bitcoin Base58 alphabet is `123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz`.
+2. **Check** — append two characters using integer division and zero-based indexing.
 
    ```
-   digest = BLAKE2b-256(ASCII("pdvrdt key check v1") || key_bytes)   (19-byte label, no NUL; unkeyed)
+   digest = BLAKE2b-256(ASCII("pdvrdt key check v1") || key_bytes)   (19-byte label, no NUL, unkeyed)
    value  = big_endian_u32(digest[0..4]) mod 3364
    check  = alphabet[value / 58] || alphabet[value mod 58]
    ```
-3. ***Display*** — the 24 characters in six groups of four, joined with `-`.
+3. **Display** — the 24 characters in six groups of four, joined with `-`.
 
-When a KEY is entered, spaces, tabs and `-` are ignored and letters are case-sensitive. A numeric entry of 1–20 digits (*no leading zero, at most 18446744073709551615, never 0*) is an old (*pre-6.0*) PIN.
+When a KEY is entered, spaces, tabs and `-` are ignored and letters are case-sensitive. The checksum detects most typing mistakes. A valid checksum alone cannot confirm that the KEY belongs to an image. The numeric PINs of images made before 6.0 are not accepted.
 
 | Key bytes (hex) | KEY |
 | --- | --- |
@@ -225,64 +227,85 @@ When a KEY is entered, spaces, tabs and `-` are ignored and letters are case-sen
 | `80000000000000000000000000000000` | `GokL-Usho-3eiV-vNYN-d1wg-fywf` |
 | `ffffffffffffffffffffffffffffffff` | `YcVf-xkQb-6JRz-qk5k-F2tN-Lvdj` |
 
-***Encryption key*** — Argon2id (*libsodium `crypto_pwhash`, ALG_ARGON2ID13, opslimit 2, memlimit 64 MiB*) with the 16 raw key bytes as the password and the random salt stored in the image (*metadata version KDF3*). Old images (*KDF2*) hash the PIN's decimal digits instead.
+**Encryption key.** Use libsodium `crypto_pwhash` with `ALG_ARGON2ID13`, opslimit 2, memlimit 64 MiB and a 32-byte output. The password is the 16 raw KEY bytes. The 16-byte random salt is stored in KDF3 metadata in the image. The CLI reports legacy KDF2 profiles as unsupported.
 
-***Reddit carrier key (-r, carrier version 4)*** — `D` = Argon2id(password = the 16 key bytes, salt = ASCII `pdvrdtcarrier-v4`, opslimit 2, memlimit 64 MiB, 32-byte output); the carrier key is BLAKE2b-256 of ASCII `pdvrdt carrier v4` keyed with `D`. For key bytes `000102…0f` it is `6eba642bddf8a83f77945ef0d588a818a6810090beb97729990957f6f97e91c8`. That 256-bit key drives the same ChaCha20 sample permutation and whitening as carrier version 3 (*see `src/reddit_steg.rs`*), which old PIN images still use. This hides *where* the data is. It does not stop statistical steganalysis from detecting that an image carries hidden data.
+**Reddit carrier key** (`-r`, version 4). Derive `D` with the same Argon2id settings and raw KEY bytes, using the fixed ASCII salt `pdvrdtcarrier-v4`. Compute BLAKE2b-256 of ASCII `pdvrdt carrier v4` keyed with `D`. Neither string includes a terminating NUL.
+
+For KEY bytes `000102030405060708090a0b0c0d0e0f`, the carrier key is `6eba642bddf8a83f77945ef0d588a818a6810090beb97729990957f6f97e91c8`. This key drives the ChaCha20 sample permutation and whitening in [`src/reddit_steg.rs`](src/reddit_steg.rs). The CLI cannot read PIN-based carrier versions 1–3.
+
+## Security limitations
+
+- **KEY handling.** Protect terminal scrollback, redirected output and automation logs. They can retain the KEY printed by `conceal`. Keep it separate from the image and use a private directory for recovery.
+- **Detectability.** Encryption protects the payload contents. Observers may still detect embedded data, including changes to pixel statistics in Reddit mode.
+- **Output storage.** The CLI finishes writing before publishing a filename. It prefers an unnamed temporary file. Deletion does not securely erase data, and open references can delay space reclamation. Consider encrypted storage, backups and snapshots when handling sensitive files.
+- **Interrupted runs.** If `O_TMPFILE` or `/proc/self/fd` is unavailable, the CLI can stage output in an owner-only `.pdvrdt_tmp_NNNNNN` file in the current directory (requested mode `0600`). It publishes using a no-replace rename or hard link. If both fail, it creates no placeholder. The CLI attempts cleanup on errors, but interruptions or cleanup failures can leave a staging file containing recovered plaintext (during `recover`) or a partial/complete embedded PNG (during `conceal`). After the process exits, check for and remove any leftover staging file from that run.
+- **Memory.** The CLI makes a best effort to clear sensitive buffers it owns. Copies may remain in memory. It requests `PR_SET_DUMPABLE 0` and a zero `RLIMIT_CORE` to restrict process inspection and core dumps, warning and continuing if either request fails. Privileged processes may still read memory. Fixed-size key material (the recovery KEY, derived keys and interactive KEY input) is placed in guard-paged, `mlock()`’d `sodium_malloc` memory when the system permits it, falling back to zeroized memory otherwise. Bulk plaintext, compression and KDF buffers are not locked, so consider encrypted swap or disabling swap.
+
+## Release checks
+
+Run these commands from the Rust repository root. The full suite needs Bash, Python 3.9 or newer, GNU binutils, `sha256sum`, `cmp`, `diff`, a built C++ CLI and its tests. The shared tests compile shims with a C compiler (`cc`) and a C++23 compiler (`g++` by default, configurable with `CXX`).
+
+The defaults are `../src/pdvrdt` and `../src/tests`. For the GitHub repositories cloned side by side, build the C++ CLI first, then export both paths in the shell running the tests.
+
+```bash
+export PDVRDT_CPP_BIN="$(realpath ../pdvrdt/src/pdvrdt)"
+export PDVRDT_CPP_TESTS="$(realpath ../pdvrdt/src/tests)"
+bash src/tests/check_release.sh
+```
+
+The script builds the locked release, verifies ELF protections, runs native and shared tests, and checks cross-recovery and CLI parity. Save the log for the `Cargo.lock` hash, dependency versions, bundled libsodium version when available, executable hash and ELF shared-library names.
+
+To check only PIE, GNU RELRO, immediate binding and the non-executable stack, run `bash src/tests/verify_release.sh target/release/pdvrdt-rs`.
 
 ## Tests
 
-```console
-$ cargo test --release --locked                # unit tests and native safety tests
-$ bash src/tests/run_smoke.sh                  # quick conceal/recover smoke test
-```
-
-The remaining scripts reuse the C++ ***pdvrdt*** test fixtures, expected at `../src/tests` (a C++ ***pdvrdt*** checkout alongside this one); set `PDVRDT_CPP_TESTS` to point elsewhere. `PDVRDT_RS_BIN` selects the binary to test (default: `target/release/pdvrdt-rs`).
+Run the native tests or a quick round trip independently of the C++ project.
 
 ```console
-$ bash src/tests/run_shared_regressions.sh     # C++ golden, round-trip, image, recovery-path and terminal suites
-$ PDVRDT_CPP_BIN=/path/to/pdvrdt bash src/scripts/interop_matrix.sh   # C++ <-> Rust cross-recovery, both ways
-$ PDVRDT_CPP_BIN=/path/to/pdvrdt bash src/scripts/parity_smoke.sh     # C++ / Rust --info text parity
+$ cargo test --release --locked
+$ bash src/tests/run_smoke.sh
 ```
+
+For individual cross-project checks, use the exported paths above. Set `PDVRDT_RS_BIN` to select an existing Rust executable, particularly if you use a custom Cargo target directory. The shared suite defaults to `target/release/pdvrdt-rs`.
+
+| Command | Coverage |
+| --- | --- |
+| `bash src/tests/run_shared_regressions.sh` | Reuses C++ golden, round-trip, image, boundary, recovery-path, process-hardening, degraded-system and payload-privacy tests, then runs Rust terminal regressions with shared fixtures. |
+| `bash src/scripts/interop_matrix.sh` | Generates its own fixtures and checks recovery in both directions plus capacity-report parity. |
+| `bash src/scripts/parity_smoke.sh` | Compares shared `--info` content between the two CLIs. |
 
 ## Third-Party Software and Assets
 
-  This project uses or incorporates:
+This project uses or incorporates the following software and assets.
 
-  - [alkali](https://github.com/tom25519/alkali) — safe Rust bindings for libsodium.
-    - License: MIT OR Apache-2.0
+- [alkali](https://github.com/tom25519/alkali) — safe Rust bindings for libsodium.
+  - License: MIT OR Apache-2.0
 
-  - [libsodium-sys-stable](https://github.com/jedisct1/libsodium-sys-stable) — libsodium FFI and
-  build integration.
-    - License: MIT OR Apache-2.0
+- [libsodium-sys-stable](https://github.com/jedisct1/libsodium-sys-stable) — libsodium FFI and build integration.
+  - License: MIT OR Apache-2.0
 
-  - [libsodium](https://github.com/jedisct1/libsodium) — cryptographic random generation, Argon2id
-  key derivation, BLAKE2b, ChaCha20 keystreams and XChaCha20-Poly1305 secret streams.
-    - Bundled version: 1.0.22, compiled and statically linked by `libsodium-sys-stable`
-    - License: [ISC License](https://github.com/jedisct1/libsodium/blob/master/LICENSE)
-    - Copyright (c) 2013-2026 Frank Denis
+- [libsodium](https://github.com/jedisct1/libsodium) — cryptographic random generation, Argon2id key derivation, BLAKE2b, ChaCha20 keystreams and XChaCha20-Poly1305 secret streams.
+  - Bundled version: 1.0.22, compiled and statically linked by `libsodium-sys-stable`
+  - License: [ISC License](https://github.com/jedisct1/libsodium/blob/master/LICENSE)
+  - Copyright (c) 2013-2026 Frank Denis
 
-  - [png](https://github.com/image-rs/image-png) — PNG decoding and encoding.
-    - License: MIT OR Apache-2.0
+- [png](https://github.com/image-rs/image-png) — PNG decoding and encoding.
+  - License: MIT OR Apache-2.0
 
-  - [flate2](https://github.com/rust-lang/flate2-rs) — DEFLATE and zlib-format compression and
-  decompression using its pure-Rust backend.
-    - License: MIT OR Apache-2.0
+- [flate2](https://github.com/rust-lang/flate2-rs) — DEFLATE and zlib-format compression and decompression using its pure-Rust backend.
+  - License: MIT OR Apache-2.0
 
-  - [crc32fast](https://github.com/srijs/rust-crc32fast) — CRC-32 calculation.
-    - License: MIT OR Apache-2.0
+- [crc32fast](https://github.com/srijs/rust-crc32fast) — CRC-32 calculation.
+  - License: MIT OR Apache-2.0
 
-  - [zeroize](https://github.com/RustCrypto/utils/tree/master/zeroize) — secure clearing of
-  sensitive values from memory.
-    - License: MIT OR Apache-2.0
+- [zeroize](https://github.com/RustCrypto/utils/tree/master/zeroize) — secure clearing of sensitive values from memory.
+  - License: MIT OR Apache-2.0
 
-  - [anyhow](https://github.com/dtolnay/anyhow) — application error handling.
-    - License: MIT OR Apache-2.0
+- [anyhow](https://github.com/dtolnay/anyhow) — application error handling.
+  - License: MIT OR Apache-2.0
 
-  - [libc](https://github.com/rust-lang/libc) — Linux/POSIX system-call and terminal interfaces.
-    - License: MIT OR Apache-2.0
+- [libc](https://github.com/rust-lang/libc) — Linux/POSIX system-call and terminal interfaces.
+  - License: MIT OR Apache-2.0
 
-  - [Compact ICC Profiles](https://github.com/saucecontrol/Compact-ICC-Profiles) — the Mastodon ICC
-  carrier template is derived from `sRGB-v2-nano.icc`.
-    - License: [CC0 1.0 Universal](https://github.com/saucecontrol/Compact-ICC-Profiles/blob/master/license)
-
-##
+- [Compact ICC Profiles](https://github.com/saucecontrol/Compact-ICC-Profiles) — the Mastodon ICC carrier template is derived from `sRGB-v2-nano.icc`.
+  - License: [CC0 1.0 Universal](https://github.com/saucecontrol/Compact-ICC-Profiles/blob/master/license)

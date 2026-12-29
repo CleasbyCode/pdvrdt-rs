@@ -53,7 +53,7 @@ $ cd pdvrdt-rs
 
 $ cargo build --release --locked
 
-$ sudo install -m 0755 target/release/pdvrdt-rs /usr/local/bin/pdvrdt-rs
+$ sudo cp target/release/pdvrdt-rs /usr/bin
 ```
 
 ## Usage

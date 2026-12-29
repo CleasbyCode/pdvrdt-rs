@@ -2,6 +2,7 @@
 name = "pdvrdt"
 version = "6.0.0"
 edition = "2021"
+rust-version = "1.88"
 description = "Linux-only PNG data-vehicle steganography tool (pdvrdt-rs)"
 license = "MIT"
 readme = "README.md"
